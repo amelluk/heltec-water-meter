@@ -1,0 +1,1116 @@
+substitutions:
+  devicename: esphome-wmbus-heltec-v4
+  friendly_name: "wMBus Bridge Heltec V4"
+  # Two minutes without a decoded frame marks the reading stale.
+  stale_after_ms: "120000"
+  mqtt_heartbeat_ms: "300000"
+  mqtt_state_topic: "watermeter/water/state"
+  consumption_timezone: "Europe/London"
+
+# Counter snapshots are batched to limit flash writes. On restart a subsequent
+# reading in the same period recovers usage since the last saved snapshot.
+preferences:
+  flash_write_interval: 5min
+
+globals:
+  - id: water_monitor
+    type: water::Monitor
+    restore_value: no
+    initial_value: 'water::Monitor()'
+  - id: water_boot_id
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: clock_sync_source
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: last_clock_sync_ms
+    type: uint64_t
+    restore_value: no
+    initial_value: '0'
+  # Stable flash key and binary layout: keep meter_profile_v2 and its type
+  # unchanged across firmware updates; future schema changes need migration.
+  # One saved profile binds meter identity and all consumption history together.
+  - id: meter_profile_v1
+    type: water::LegacyMeterProfile
+    restore_value: yes
+    initial_value: 'water::LegacyMeterProfile()'
+  - id: meter_profile_v2
+    type: water::MeterProfile
+    restore_value: yes
+    initial_value: 'water::MeterProfile()'
+  - id: meter_discovery
+    type: water::Discovery
+    restore_value: no
+    initial_value: 'water::Discovery()'
+  - id: network_state_v1
+    type: water::LegacyNetworkState
+    restore_value: yes
+    initial_value: 'water::LegacyNetworkState()'
+  - id: network_state_v2
+    type: water::NetworkState
+    restore_value: yes
+    initial_value: 'water::NetworkState()'
+  - id: network_runtime
+    type: water::NetworkRuntime
+    restore_value: no
+    initial_value: 'water::NetworkRuntime()'
+  - id: setup_credentials_v1
+    type: water::SetupCredentials
+    restore_value: yes
+    initial_value: 'water::SetupCredentials()'
+
+switch:
+  - platform: gpio
+    id: vext_power
+    pin:
+      number: GPIO36
+      inverted: true
+    restore_mode: ALWAYS_ON
+    internal: true
+
+esphome:
+  name: ${devicename}
+  friendly_name: ${friendly_name}
+  min_version: 2026.1.3
+  name_add_mac_suffix: false
+  includes:
+    - izar_decoder.h
+    # Copy the header and include its type before generated global declarations.
+    - water_monitor.h
+    - <water_monitor.h>
+    - water_history.h
+    - <water_history.h>
+    - water_monthly.h
+    - water_config.h
+    - <water_config.h>
+    - water_network.h
+    - <water_network.h>
+    - water_setup.h
+    - <water_setup.h>
+    - water_backup.h
+    - water_history_web.h
+  on_shutdown:
+    # Shutdown runs in reverse priority order. Flush after restoring globals
+    # have staged their final values, independently of the interval syncer.
+    - priority: 900
+      then:
+        - script.execute: persist_water_profile
+  on_boot:
+    # Globals restore at 800. Choose a saved or trial configuration before
+    # Wi-Fi (250), MQTT (200), mDNS and API components initialize.
+    - priority: 799
+      then:
+        - script.execute: initialise_network
+    # Start Wi-Fi after web_server (249), so an unconfigured receiver can
+    # immediately start its setup hotspot and captive DNS.
+    - priority: 245
+      then:
+        - lambda: |-
+            auto &runtime = id(network_runtime);
+            if (!runtime.ready || !id(setup_credentials_v1).valid() || runtime.setup_ssid.empty()) return;
+            wifi::WiFiAP station;
+            station.set_ssid(runtime.values.ssid);
+            station.set_password(runtime.values.wifi_password);
+            if (runtime.values.ssid[0]) id(network_wifi).set_sta(station);
+            else id(network_wifi).clear_sta();
+            id(network_wifi).enable();
+            // A legacy provisioning record must not override this profile.
+            auto actual = id(network_wifi).get_sta();
+            if (actual.get_ssid().str() != runtime.values.ssid ||
+                actual.get_password().str() != runtime.values.wifi_password) {
+              id(network_wifi).disable();
+              id(network_wifi).save_wifi_sta(runtime.values.ssid, runtime.values.wifi_password);
+              if (!runtime.values.ssid[0]) id(network_wifi).clear_sta();
+              id(network_wifi).enable();
+            }
+    - priority: 199
+      then:
+        - lambda: |-
+            auto &runtime = id(network_runtime);
+            if (!runtime.ready || !runtime.values.mqtt_enabled || !water::broker_valid(runtime.values.mqtt_host)) return;
+            char mac[MAC_ADDRESS_BUFFER_SIZE];
+            get_mac_address_into_buffer(mac);
+            runtime.effective_client_id = runtime.values.mqtt_client_id[0]
+                ? std::string(runtime.values.mqtt_client_id) : std::string(runtime.values.hostname) + "-" + mac;
+            id(mqtt_client).set_broker_address(runtime.values.mqtt_host);
+            id(mqtt_client).set_broker_port(runtime.values.mqtt_port);
+            id(mqtt_client).set_client_id(runtime.effective_client_id);
+            id(mqtt_client).set_username(runtime.values.mqtt_username);
+            id(mqtt_client).set_password(runtime.values.mqtt_password);
+            id(mqtt_client).enable();
+    # Register before web_server (249), so the hotspot root can open Network.
+    - priority: 251
+      then:
+        - lambda: |-
+            esphome::web_server_base::global_web_server_base->add_handler(&water::history_web());
+    - priority: -100
+      then:
+        - lambda: |-
+            char boot_id[9];
+            snprintf(boot_id, sizeof(boot_id), "%08X", (unsigned) random_uint32());
+            id(water_boot_id) = boot_id;
+            // The radio derives these topics even with diagnostics disabled.
+            // An empty telegram_topic in YAML falls back to its default, so
+            // clear the output topics after setup, before the main loop runs.
+            id(water_radio).set_telegram_topic("");
+            id(water_radio).set_rx_topic("");
+            id(water_radio).set_health_topic("");
+            id(water_radio).set_meters_topic("");
+            id(meter_last_rx).publish_state("No reception yet");
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  cpu_frequency: 160MHz
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_HTTPD_MAX_REQ_HDR_LEN: "4096"
+      # Trap a stack overrun at its source rather than a later scheduler crash.
+      CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK: "y"
+
+psram:
+  mode: quad
+
+debug:
+  update_interval: 60s
+
+sensor:
+  # Empty state topics disable automatic MQTT publishing, while preserving
+  # sensor updates for the OLED, web interface and Native API.
+  - platform: template
+    name: "Water meter Signal Strength"
+    id: meter_rssi
+    state_topic: !lambda 'return std::string();'
+    unit_of_measurement: "dBm"
+    device_class: signal_strength
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+    web_server:
+      sorting_group_id: reception_group
+      sorting_weight: 40
+
+  - platform: template
+    name: "Water meter Total Consumption"
+    id: water_total
+    state_topic: !lambda 'return std::string();'
+    unit_of_measurement: "m³"
+    accuracy_decimals: 3
+    device_class: water
+    state_class: total_increasing
+    update_interval: never
+    web_server:
+      sorting_group_id: readings_group
+      sorting_weight: 10
+
+  - platform: template
+    name: "Water meter Previous Month"
+    id: water_last_month
+    state_topic: !lambda 'return std::string();'
+    unit_of_measurement: "m³"
+    accuracy_decimals: 3
+    device_class: water
+    update_interval: never
+    web_server:
+      sorting_group_id: readings_group
+      sorting_weight: 20
+
+  - platform: template
+    name: "Water meter Battery Remaining"
+    id: water_battery
+    state_topic: !lambda 'return std::string();'
+    unit_of_measurement: "y"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: readings_group
+      sorting_weight: 30
+
+  - platform: template
+    name: "Water meter Reception Age"
+    id: meter_rx_age
+    state_topic: !lambda 'return std::string();'
+    unit_of_measurement: "s"
+    device_class: duration
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (!id(water_monitor).has_reading()) return NAN;
+      return id(water_monitor).age_seconds(esp_timer_get_time() / 1000ULL);
+    web_server:
+      sorting_group_id: reception_group
+      sorting_weight: 20
+
+  - platform: template
+    name: "Water meter Used Today"
+    id: water_today
+    state_topic: !lambda 'return std::string();'
+    unit_of_measurement: "L"
+    device_class: water
+    accuracy_decimals: 0
+    update_interval: never
+    web_server:
+      sorting_group_id: consumption_group
+      sorting_weight: 10
+
+  - platform: template
+    name: "Water meter Used This Hour"
+    id: water_this_hour
+    state_topic: !lambda 'return std::string();'
+    unit_of_measurement: "L"
+    device_class: water
+    accuracy_decimals: 0
+    update_interval: never
+    web_server:
+      sorting_group_id: consumption_group
+      sorting_weight: 30
+
+  - platform: wifi_signal
+    name: "Water meter Wi-Fi Strength"
+    id: device_wifi_strength
+    state_topic: !lambda 'return std::string();'
+    update_interval: 30s
+    web_server:
+      sorting_group_id: information_group
+      sorting_weight: 40
+
+binary_sensor:
+  - platform: status
+    name: "Water meter Device Online"
+    id: device_online
+    state_topic: !lambda 'return std::string();'
+    web_server:
+      sorting_group_id: device_group
+      sorting_weight: 10
+
+  - platform: template
+    name: "Water meter Reading Stale"
+    id: meter_stale
+    state_topic: !lambda 'return std::string();'
+    device_class: problem
+    lambda: |-
+      return !id(water_monitor).fresh(esp_timer_get_time() / 1000ULL, ${stale_after_ms}ULL);
+    web_server:
+      sorting_group_id: reception_group
+      sorting_weight: 30
+
+  - platform: template
+    name: "Water meter MQTT Connected"
+    state_topic: !lambda 'return std::string();'
+    device_class: connectivity
+    lambda: return id(mqtt_client).is_connected();
+    web_server:
+      sorting_group_id: device_group
+      sorting_weight: 20
+
+text_sensor:
+  - platform: version
+    name: "Water meter Firmware Version"
+    id: device_firmware_version
+    state_topic: !lambda 'return std::string();'
+    hide_timestamp: false
+    hide_hash: false
+    web_server:
+      sorting_group_id: information_group
+      sorting_weight: 10
+
+  - platform: uptime
+    name: "Water meter Uptime"
+    id: device_uptime
+    state_topic: !lambda 'return std::string();'
+    update_interval: 10s
+    format:
+      separator: " "
+    web_server:
+      sorting_group_id: information_group
+      sorting_weight: 20
+
+  - platform: wifi_info
+    ip_address:
+      name: "Water meter IP Address"
+      id: water_device_ip
+      state_topic: !lambda 'return std::string();'
+      web_server:
+        sorting_group_id: information_group
+        sorting_weight: 30
+
+  - platform: debug
+    reset_reason:
+      name: "Water meter Last Restart Reason"
+      id: device_reset_reason
+      state_topic: !lambda 'return std::string();'
+      web_server:
+        sorting_group_id: information_group
+        sorting_weight: 50
+
+  - platform: template
+    name: "Water meter Clock Sync Status"
+    id: device_clock_sync_status
+    entity_category: diagnostic
+    state_topic: !lambda 'return std::string();'
+    update_interval: 10s
+    lambda: |-
+      if (!id(sntp_time).now().is_valid() && !id(ha_time).now().is_valid()) {
+        return std::string("Clock invalid; waiting for sync");
+      }
+      if (id(clock_sync_source).empty()) {
+        return std::string("Clock valid; no sync observed since boot");
+      }
+      const uint64_t age_min =
+          (esp_timer_get_time() / 1000ULL - id(last_clock_sync_ms)) / 60000;
+      return id(clock_sync_source) + "; last sync " +
+          (age_min == 0 ? std::string("<1 min ago") : std::to_string(age_min) + " min ago");
+    web_server:
+      sorting_group_id: information_group
+      sorting_weight: 60
+
+  - platform: template
+    name: "Water meter Consumption Graphs URL"
+    entity_category: diagnostic
+    state_topic: !lambda 'return std::string();'
+    update_interval: 30s
+    lambda: |-
+      if (!id(water_device_ip).has_state() || id(water_device_ip).state.empty())
+        return std::string("Waiting for IP address");
+      return std::string("http://") + id(water_device_ip).state + "/water/graphs";
+    web_server:
+      sorting_group_id: information_group
+      sorting_weight: 70
+
+  - platform: template
+    name: "Water meter Last Reception UTC"
+    id: meter_last_rx
+    state_topic: !lambda 'return std::string();'
+    update_interval: never
+    web_server:
+      sorting_group_id: reception_group
+      sorting_weight: 10
+
+  - platform: template
+    name: "Water meter Reading Status"
+    id: meter_reading_status
+    state_topic: !lambda 'return std::string();'
+    update_interval: 5s
+    lambda: |-
+      if (!id(meter_profile_v2).selected.valid()) return std::string("unconfigured");
+      return std::string(id(water_monitor).status(
+          esp_timer_get_time() / 1000ULL, ${stale_after_ms}ULL));
+    web_server:
+      sorting_group_id: readings_group
+      sorting_weight: 0
+
+  - platform: template
+    name: "Water meter Today Coverage"
+    id: water_today_coverage
+    state_topic: !lambda 'return std::string();'
+    update_interval: never
+    web_server:
+      sorting_group_id: consumption_group
+      sorting_weight: 20
+
+  - platform: template
+    name: "Water meter This Hour Coverage"
+    id: water_hour_coverage
+    state_topic: !lambda 'return std::string();'
+    update_interval: never
+    web_server:
+      sorting_group_id: consumption_group
+      sorting_weight: 40
+
+i2c:
+  sda: GPIO17
+  scl: GPIO18
+  scan: true
+  frequency: 100kHz
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 10
+
+display:
+  - platform: ssd1306_i2c
+    model: "SSD1306 128x64"
+    address: 0x3C
+    reset_pin: GPIO21
+    update_interval: 2s
+    lambda: |-
+      if (id(network_wifi).is_ap_active()) {
+        it.print(0, 0, id(font_small), "Wi-Fi setup hotspot");
+        it.line(0, 13, 127, 13);
+        it.print(0, 15, id(font_small), id(network_runtime).setup_ssid.c_str());
+        it.printf(0, 27, id(font_small), "PW: %s", id(setup_credentials_v1).password);
+        it.print(0, 39, id(font_small), water::SETUP_IP);
+        it.print(0, 51, id(font_small), "Open Network tab");
+        return;
+      }
+      if (!id(meter_profile_v2).selected.valid()) {
+        it.print(0, 0, id(font_small), "Water meter setup");
+        it.line(0, 13, 127, 13);
+        it.print(0, 15, id(font_small), "Open the web page");
+        it.print(0, 27, id(font_small), "Configuration > Scan");
+        it.print(0, 39, id(font_small), "Choose your meter");
+        return;
+      }
+      it.printf(0, 0, id(font_small), "Water %s",
+                id(meter_profile_v2).selected.id_text().c_str());
+
+      it.line(0, 13, 127, 13);
+
+      if (!isnan(id(water_total).state)) {
+        it.printf(0, 15, id(font_small),
+                  "Total: %.3f m3",
+                  id(water_total).state);
+      } else {
+        it.print(0, 15, id(font_small),
+                 "Waiting for meter...");
+      }
+
+      const uint64_t now_ms = esp_timer_get_time() / 1000ULL;
+      // Alternate usage and diagnostics every eight seconds. An asterisk
+      // means only part of this calendar period has been tracked.
+      if ((now_ms / 8000) % 2 == 0) {
+        if (!isnan(id(water_today).state)) {
+          it.printf(0, 27, id(font_small), "Today%s: %.0f L",
+                    id(meter_profile_v2).consumption.day_partial() ? "*" : "",
+                    id(water_today).state);
+        } else {
+          it.print(0, 27, id(font_small), "Today: waiting...");
+        }
+        if (!isnan(id(water_this_hour).state)) {
+          it.printf(0, 39, id(font_small), "Hour%s: %.0f L",
+                    id(meter_profile_v2).consumption.hour_partial() ? "*" : "",
+                    id(water_this_hour).state);
+        } else {
+          it.print(0, 39, id(font_small), "Hour: waiting...");
+        }
+      } else {
+        if (!isnan(id(water_last_month).state)) {
+          it.printf(0, 27, id(font_small), "Last month: %.0f L",
+                    id(water_last_month).state * 1000.0f);
+        }
+        if (!isnan(id(meter_rssi).state)) {
+          it.printf(0, 39, id(font_small), "RSSI: %.0f dBm",
+                    id(meter_rssi).state);
+        }
+      }
+
+      if (id(water_monitor).has_reading()) {
+        const uint32_t elapsed = id(water_monitor).age_seconds(now_ms);
+        it.printf(0, 51, id(font_small),
+                  id(water_monitor).fresh(now_ms, ${stale_after_ms}ULL)
+                      ? "Last RX: %lus" : "STALE: %lus",
+                  (unsigned long) elapsed);
+      } else {
+        it.print(0, 51, id(font_small), "No reception yet");
+      }
+
+
+external_components:
+  - source: github://Kustonium/esphome-wmbus-bridge-rawonly@main
+    components: [wmbus_radio]
+    refresh: 0s
+  - source:
+      type: local
+      path: components
+    components: [water_setup]
+
+water_setup:
+
+logger:
+  level: info
+  logs:
+    mqtt: warn
+    component: warn
+
+wifi:
+  id: network_wifi
+  enable_on_boot: false
+  # Station credentials are supplied from the saved Network-page profile.
+  power_save_mode: none
+  reboot_timeout: 0s
+  ap:
+    # Replaced with unique, saved credentials before Wi-Fi can be enabled.
+    ssid: "WaterMeter-Setup"
+    password: "disabled-until-initialised"
+    ap_mode: FALLBACK
+    ap_timeout: 30s
+    manual_ip:
+      static_ip: 192.168.4.1
+      gateway: 192.168.4.1
+      subnet: 255.255.255.0
+
+# Serve the meter readings directly from the device, including the web assets.
+web_server:
+  port: 80
+  version: 3
+  # One shared local frontend for / and /water/graphs. Empty js_url prevents
+  # loading the default hosted interface; /0.js is embedded in the firmware.
+  local: false
+  js_url: ""
+  css_include: web/dashboard.css
+  js_include: web/consumption-graphs.js
+  log: false
+  ota: false
+  sorting_groups:
+    - id: readings_group
+      name: "Water readings"
+      sorting_weight: 10
+    - id: reception_group
+      name: "Meter reception"
+      sorting_weight: 20
+    - id: consumption_group
+      name: "Current consumption (Europe/London)"
+      sorting_weight: 15
+    - id: device_group
+      name: "Device connection"
+      sorting_weight: 30
+    - id: information_group
+      name: "Device information"
+      sorting_weight: 40
+
+mqtt:
+  id: mqtt_client
+  enable_on_boot: false
+  reboot_timeout: 0s
+  on_connect:
+    - lambda: id(water_monitor).connected();
+  # Required component field; replaced from saved settings before enabling.
+  broker: ""
+  # EN: plain MQTT on 1883; don't enable TLS unless your broker has a valid cert
+  #     (a wrong/unknown cert blocks the ESP from connecting).
+  # PL: zwykłe MQTT na 1883; nie włączaj TLS bez pewności co do certu brokera
+  #     (zły/nieznany cert blokuje połączenie ESP).
+  port: 1883
+  # EN: no skip_cert_cn_check here: since ESPHome 2026.11 it switches TLS on.
+  # PL: bez skip_cert_cn_check: od ESPHome 2026.11 ta opcja włącza TLS.
+  discovery: false
+  log_topic: null
+  birth_message:
+  will_message:
+  shutdown_message:
+
+
+api:
+  # A standalone MQTT receiver must not reboot because no Native API client is
+  # connected. ESPHome's default is reboot_timeout: 15min, which restarted these
+  # boards every 15 minutes (measured 2026-08-20/21: 51 distinct boot_id per
+  # board in one night, median 900 s apart). 0s disables that watchdog only -
+  # Native API and time: platform: homeassistant keep working.
+  reboot_timeout: 0s
+ota:
+  - platform: esphome
+    on_begin:
+      - script.execute: persist_water_profile
+# Reception timestamp: SNTP first, HA time as a fallback. If only
+# `homeassistant` is listed and HA API is not connected, the clock
+# never gets set and /rx frames go out without `received_at` - the
+# add-on then reports "no timestamp" indefinitely. SNTP works from
+# WiFi alone, so it recovers frames even before HA sees the board.
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: ${consumption_timezone}
+    on_time_sync:
+      - lambda: |-
+          id(clock_sync_source) = "SNTP";
+          id(last_clock_sync_ms) = esp_timer_get_time() / 1000ULL;
+    servers:
+      - pl.pool.ntp.org
+      - 0.pool.ntp.org
+  - platform: homeassistant
+    id: ha_time
+    timezone: ${consumption_timezone}
+    on_time_sync:
+      - lambda: |-
+          id(clock_sync_source) = "Home Assistant";
+          id(last_clock_sync_ms) = esp_timer_get_time() / 1000ULL;
+
+# Polling independently of reception ensures stale status and heartbeats are
+# published even when the meter goes silent. on_frame also runs this script.
+interval:
+  - interval: 1s
+    then:
+      - script.execute: process_network_configuration
+      - script.execute: process_meter_configuration
+      - script.execute: publish_water_state
+  - interval: 5s
+    then:
+      - script.execute: update_consumption_display
+
+script:
+  - id: persist_water_profile
+    mode: single
+    then:
+      - lambda: |-
+          ::meter_profile_v2->update();
+          if (!global_preferences->sync())
+            ESP_LOGE("water", "Could not save meter totals and history to flash");
+
+  - id: initialise_network
+    mode: single
+    then:
+      - lambda: |-
+          if (id(meter_profile_v2).migrate(id(meter_profile_v1))) {
+            ::meter_profile_v2->update();
+            if (!global_preferences->sync()) ESP_LOGE("water", "Could not flush migrated consumption profile");
+          }
+          auto &state = id(network_state_v2);
+          state.migrate(id(network_state_v1));
+          auto &runtime = id(network_runtime);
+          char mac[MAC_ADDRESS_BUFFER_SIZE];
+          get_mac_address_into_buffer(mac);
+          runtime.setup_ssid = water::setup_ssid(mac);
+          if (!id(setup_credentials_v1).valid() && id(setup_credentials_v1).initialise(water::setup_randomness())) {
+            ::setup_credentials_v1->update();
+            global_preferences->sync();
+          }
+          auto hotspot = id(network_wifi).get_ap();
+          hotspot.set_ssid(runtime.setup_ssid);
+          hotspot.set_password(id(setup_credentials_v1).password);
+          id(network_wifi).set_ap(hotspot);
+          if (!state.initialized) {
+            state.active = water::setup_network_values("${devicename}");
+            state.initialized = true;
+          }
+          const bool had_pending = state.pending;
+          const bool trial = state.begin_boot();
+          if (had_pending) {
+            ::network_state_v2->update();
+            if (!global_preferences->sync()) {
+              state.rollback();
+              ::network_state_v2->update();
+              global_preferences->sync();
+              runtime.storage_error = true;
+              runtime.message = "Storage error. Using the previous network settings.";
+            }
+          }
+          runtime.values = trial && !runtime.storage_error ? state.trial : state.active;
+          runtime.ready = true;
+          if (trial && !runtime.storage_error) {
+            runtime.connection_test.start(esp_timer_get_time() / 1000ULL);
+            runtime.message = "Testing Wi-Fi. Previous settings will be restored if connection fails within 90 seconds.";
+          } else if (!runtime.storage_error) {
+            runtime.message = state.result == water::NetworkResult::REVERTED
+                ? "The Wi-Fi connection test failed. Previous network settings were restored."
+                : state.result == water::NetworkResult::INTERRUPTED
+                ? "An interrupted network test was rolled back to the previous settings."
+                : "Network settings are active.";
+          }
+          if (water::validate_network(runtime.values) != nullptr)
+            runtime.message = "Network settings are incomplete. Use the setup hotspot to configure this receiver.";
+          // ESPHome 2026.11 exposes its name as a const reference without a
+          // runtime setter. At boot only, bind the underlying non-const name
+          // to this global's immutable, boot-lifetime hostname buffer. This
+          // runs before network components derive DHCP, mDNS and API names.
+          const_cast<StringRef &>(App.get_name()) = StringRef(runtime.values.hostname);
+          runtime.use_address = std::string(runtime.values.hostname) + ".local";
+          id(network_wifi).set_use_address(runtime.use_address.c_str());
+
+  - id: process_network_configuration
+    mode: single
+    then:
+      - lambda: |-
+          auto &state = id(network_state_v2);
+          auto &runtime = id(network_runtime);
+          auto &web = water::history_web();
+          const uint64_t now = esp_timer_get_time() / 1000ULL;
+          runtime.setup_active = id(network_wifi).is_ap_active();
+          water::NetworkEdit edit;
+          uint32_t request_id{0};
+          if (web.take_network_command(edit, request_id)) {
+            std::unique_ptr<water::NetworkValues> candidate(new (std::nothrow) water::NetworkValues());
+            if (!candidate) {
+              web.finish_network_command(request_id, false, "Not enough memory to edit settings. Current settings were kept.");
+              return;
+            }
+            const char *error = !runtime.ready ? "Network configuration is not ready." :
+                state.pending ? "Wait until the pending network change finishes." :
+                edit.revision != state.revision ? "Settings changed in another browser. Reload the form before saving." :
+                water::apply_network_edit(runtime.values, edit, *candidate);
+            if (error) web.finish_network_command(request_id, false, error);
+            else {
+              std::unique_ptr<water::NetworkState> previous(new (std::nothrow) water::NetworkState(state));
+              if (!previous) {
+                web.finish_network_command(request_id, false, "Not enough memory to save settings. Current settings were kept.");
+                return;
+              }
+              if (!state.stage(*candidate, edit.revision)) {
+                web.finish_network_command(request_id, false, "Could not stage the network settings. Reload and try again.");
+              } else {
+                ::network_state_v2->update();
+                if (!global_preferences->sync()) {
+                  state = *previous;
+                  ::network_state_v2->update();
+                  global_preferences->sync();
+                  web.finish_network_command(request_id, false, "Could not save to device storage. Network settings were not changed.");
+                } else {
+                  runtime.reboot_at_ms = now + 3000;
+                  runtime.message = "Settings saved for a connection test. The receiver will restart in three seconds.";
+                  web.finish_network_command(request_id, true, "Network settings saved. Restarting to test the connection.");
+                }
+              }
+            }
+          }
+          if (runtime.connection_test.running()) {
+            const bool stable = runtime.connection_test.ready(now, id(network_wifi).is_connected());
+            if (stable && now - runtime.last_save_attempt_ms >= 5000) {
+              runtime.last_save_attempt_ms = now;
+              std::unique_ptr<water::NetworkState> previous(new (std::nothrow) water::NetworkState(state));
+              if (!previous) { runtime.message = "Not enough memory to confirm settings. Retrying."; return; }
+              state.commit();
+              ::network_state_v2->update();
+              if (global_preferences->sync()) {
+                runtime.connection_test.finish();
+                runtime.message = "Wi-Fi connection confirmed. Network settings are saved.";
+              } else {
+                state = *previous;
+                ::network_state_v2->update();
+                runtime.message = "Wi-Fi connected, but saving failed. Retrying device storage.";
+              }
+            }
+            if (runtime.connection_test.expired(now)) {
+              state.rollback();
+              ::network_state_v2->update();
+              global_preferences->sync();
+              runtime.connection_test.finish();
+              runtime.message = "Connection test failed. Restarting with the previous settings.";
+              runtime.reboot_at_ms = now + 1000;
+            }
+          }
+          web.update_network(state, runtime, id(network_wifi).is_connected(),
+              id(mqtt_client).is_connected(), id(water_device_ip).state);
+          if (runtime.reboot_at_ms && now >= runtime.reboot_at_ms) App.safe_reboot();
+
+  - id: process_meter_configuration
+    mode: single
+    then:
+      - lambda: |-
+          const uint64_t now_ms = esp_timer_get_time() / 1000ULL;
+          auto &web = water::history_web();
+          auto &profile = id(meter_profile_v2);
+          auto &discovery = id(meter_discovery);
+          water::ConfigCommand command;
+          if (web.take_command(command)) {
+            if (command.action == water::ConfigAction::START_SCAN) {
+              discovery.start(now_ms);
+              web.finish_command(command.request_id, true, "Scan started. Listening for meter broadcasts.");
+            } else if (command.action == water::ConfigAction::STOP_SCAN) {
+              discovery.stop();
+              web.finish_command(command.request_id, true, "Scan stopped. Discovered meters remain available for selection.");
+            } else if (command.expected_previous != profile.selected) {
+              web.finish_command(command.request_id, false, "Selection changed in another browser. Refresh and review the meter again.");
+            } else if (!discovery.can_select(command.meter, now_ms)) {
+              web.finish_command(command.request_id, false, "This meter has not been decoded recently. Scan again before selecting it.");
+            } else {
+              std::unique_ptr<water::MeterProfile> previous_profile(new (std::nothrow) water::MeterProfile(profile));
+              if (!previous_profile) { web.finish_command(command.request_id, false, "Not enough memory to select a meter."); return; }
+              const bool changed = profile.select(command.meter);
+              // Save the ID and its empty/new counters atomically as one blob.
+              // Flush this user action now; normal history writes stay batched.
+              ::meter_profile_v2->update();
+              if (!global_preferences->sync()) {
+                profile = *previous_profile;
+                ::meter_profile_v2->update();
+                global_preferences->sync();
+                web.finish_command(command.request_id, false, "Could not save to device storage. Selection was not changed.");
+              } else {
+                if (changed) {
+                  id(water_monitor).clear_reading();
+                  id(water_total).publish_state(NAN);
+                  id(water_last_month).publish_state(NAN);
+                  id(water_battery).publish_state(NAN);
+                  id(meter_rssi).publish_state(NAN);
+                  id(meter_rx_age).publish_state(NAN);
+                  id(meter_reading_status).publish_state("waiting");
+                  id(meter_last_rx).publish_state("Waiting for selected meter");
+                }
+                web.finish_command(command.request_id, true, changed
+                    ? "Meter selection saved. Waiting for its next reading."
+                    : "This meter is already selected. Existing history was kept.");
+                id(update_consumption_display).execute();
+              }
+            }
+          }
+          std::string restore_json;
+          uint32_t restore_id{0};
+          if (web.take_restore(restore_json, restore_id)) {
+            std::unique_ptr<water::MeterProfile> imported(new (std::nothrow) water::MeterProfile());
+            if (!imported) { web.finish_restore(restore_id, false, "Not enough memory to restore consumption."); return; }
+            JsonDocument document;
+            const auto parse_error = deserializeJson(document, restore_json, DeserializationOption::NestingLimit(8));
+            std::string().swap(restore_json);
+            const char *error = parse_error ? "Backup JSON is invalid or too deeply nested." :
+                water::parse_consumption(document.as<JsonVariantConst>(), "${consumption_timezone}", *imported);
+            if (error) { web.finish_restore(restore_id, false, error); return; }
+            auto clock = id(sntp_time).now();
+            if (!clock.is_valid()) clock = id(ha_time).now();
+            const auto epoch = imported->history.last_epoch();
+            const auto backup_clock = ESPTime::from_epoch_local(epoch);
+            const bool valid_calendar = !epoch ||
+                (imported->consumption.saved_state().day_key == backup_clock.year * 1000U + backup_clock.day_of_year &&
+                 imported->history.last_date_key() == backup_clock.year * 10000U + backup_clock.month * 100U + backup_clock.day_of_month);
+            error = water::can_restore_consumption(*imported, profile.selected,
+                clock.is_valid() ? clock.timestamp : 0,
+                id(network_state_v2).pending || id(network_runtime).reboot_at_ms);
+            if (!error && !valid_calendar) error = "Backup calendar date does not match its timestamp and timezone.";
+            if (error) web.finish_restore(restore_id, false, error);
+            else {
+              std::unique_ptr<water::MeterProfile> previous(new (std::nothrow) water::MeterProfile(profile));
+              if (!previous) { web.finish_restore(restore_id, false, "Not enough memory to save consumption. Current data was kept."); return; }
+              profile = *imported;
+              ::meter_profile_v2->update();
+              if (!global_preferences->sync()) {
+                profile = *previous;
+                ::meter_profile_v2->update(); global_preferences->sync();
+                web.finish_restore(restore_id, false, "Could not save backup to flash. Current data was kept.");
+              } else {
+                id(water_monitor).clear_reading();
+                id(water_total).publish_state(NAN);
+                id(water_last_month).publish_state(NAN);
+                id(water_battery).publish_state(NAN);
+                id(meter_rssi).publish_state(NAN);
+                id(meter_rx_age).publish_state(NAN);
+                id(meter_reading_status).publish_state("waiting");
+                id(meter_last_rx).publish_state("Waiting for meter after restore");
+                id(update_consumption_display).execute();
+                web.finish_restore(restore_id, true, "Consumption and history restored and saved. Waiting for the next meter reading.");
+              }
+            }
+          }
+          web.update_config(discovery, profile, now_ms);
+
+  - id: update_consumption_display
+    mode: single
+    then:
+      - lambda: |-
+          auto clock = id(sntp_time).now();
+          if (!clock.is_valid()) clock = id(ha_time).now();
+          const bool have_reading = id(water_monitor).has_reading();
+          const bool have_clock = clock.is_valid();
+          const uint32_t day_key = have_clock
+              ? clock.year * 1000U + clock.day_of_year : 0;
+          auto &usage = id(meter_profile_v2).consumption;
+          water::history_web().update_backups(id(meter_profile_v2), id(network_runtime).values, "${consumption_timezone}");
+          const bool have_day = have_clock && usage.has_day(day_key);
+          const bool have_hour = have_clock && usage.has_hour(clock.timestamp);
+          id(water_today).publish_state(have_day ? usage.day_litres() : NAN);
+          id(water_this_hour).publish_state(have_hour ? usage.hour_litres() : NAN);
+
+          const char *waiting = !have_clock ? "Waiting for clock"
+              : !have_reading ? "Waiting for meter" : "Waiting for current-period reading";
+          id(water_today_coverage).publish_state(!have_day ? waiting
+              : !have_reading ? "Saved; waiting for meter"
+              : usage.day_partial() ? "Partial period (*)" : "Tracking");
+          id(water_hour_coverage).publish_state(!have_hour ? waiting
+              : !have_reading ? "Saved; waiting for meter"
+              : usage.hour_partial() ? "Partial period (*)" : "Tracking");
+
+          JsonDocument live;
+          auto &monitor = id(water_monitor);
+          live["meter_id"] = nullptr;
+          if (id(meter_profile_v2).selected.valid())
+            live["meter_id"] = id(meter_profile_v2).selected.id_text();
+          live["status"] = id(meter_profile_v2).selected.valid()
+              ? monitor.status(esp_timer_get_time() / 1000ULL, ${stale_after_ms}ULL) : "unconfigured";
+          live["total_m3"] = nullptr;
+          live["previous_month_litres"] = nullptr;
+          live["battery_years"] = nullptr;
+          live["meter_rssi_dbm"] = nullptr;
+          live["reception_age_s"] = nullptr;
+          live["today_litres"] = nullptr;
+          live["hour_litres"] = nullptr;
+          live["day_partial"] = nullptr;
+          live["hour_partial"] = nullptr;
+          if (have_reading) {
+            live["total_m3"] = monitor.total_litres() / 1000.0;
+            live["previous_month_litres"] = monitor.last_month_litres();
+            live["battery_years"] = monitor.battery_years();
+            live["meter_rssi_dbm"] = monitor.rssi_dbm();
+            live["reception_age_s"] = monitor.age_seconds(esp_timer_get_time() / 1000ULL);
+          }
+          if (have_day) {
+            live["today_litres"] = usage.day_litres();
+            live["day_partial"] = usage.day_partial();
+          }
+          if (have_hour) {
+            live["hour_litres"] = usage.hour_litres();
+            live["hour_partial"] = usage.hour_partial();
+          }
+          live["today_coverage"] = id(water_today_coverage).state;
+          live["hour_coverage"] = id(water_hour_coverage).state;
+          live["last_reception_utc"] = id(meter_last_rx).state;
+          live["firmware"] = id(device_firmware_version).state;
+          live["uptime"] = id(device_uptime).state;
+          live["ip_address"] = id(water_device_ip).state;
+          live["wifi_dbm"] = id(device_wifi_strength).state;
+          live["reset_reason"] = id(device_reset_reason).state;
+          live["clock_sync"] = id(device_clock_sync_status).state;
+          live["mqtt_enabled"] = id(network_runtime).values.mqtt_enabled;
+          live["mqtt_connected"] = id(mqtt_client).is_connected();
+          water::history_web().update(
+              id(meter_profile_v2).history, id(meter_profile_v2).monthly, have_clock ? clock.timestamp : 0,
+              have_clock ? clock.year * 10000U + clock.month * 100U + clock.day_of_month : 0,
+              id(water_monitor).fresh(esp_timer_get_time() / 1000ULL, ${stale_after_ms}ULL),
+              "${consumption_timezone}", ${stale_after_ms}ULL / 1000,
+              live.as<JsonObjectConst>());
+
+  - id: publish_water_state
+    mode: single
+    then:
+      - lambda: |-
+          if (!id(meter_profile_v2).selected.valid() || !id(mqtt_client).is_connected()) return;
+          const uint64_t now_ms = esp_timer_get_time() / 1000ULL;
+          auto &monitor = id(water_monitor);
+          if (!monitor.should_publish(now_ms, ${stale_after_ms}ULL,
+                                      ${mqtt_heartbeat_ms}ULL)) return;
+
+          JsonDocument doc;
+          doc["meter_id"] = id(meter_profile_v2).selected.id_text();
+          doc["manufacturer"] = id(meter_profile_v2).selected.manufacturer_text();
+          doc["meter_version"] = id(meter_profile_v2).selected.version;
+          doc["meter_type"] = id(meter_profile_v2).selected.device_type;
+          doc["boot_id"] = id(water_boot_id);
+          doc["seq"] = monitor.next_publish_sequence();
+          doc["rx_seq"] = monitor.rx_sequence();
+          doc["status"] = monitor.status(now_ms, ${stale_after_ms}ULL);
+          doc["stale"] = !monitor.fresh(now_ms, ${stale_after_ms}ULL);
+          doc["uptime_s"] = now_ms / 1000;
+          doc["reading_age_s"] = nullptr;
+          doc["received_at"] = nullptr;
+          doc["reported_at"] = nullptr;
+          doc["total_m3"] = nullptr;
+          doc["last_month_m3"] = nullptr;
+          doc["battery_years"] = nullptr;
+          doc["rssi_dbm"] = nullptr;
+
+          auto clock = id(sntp_time).now();
+          if (!clock.is_valid()) clock = id(ha_time).now();
+          if (clock.is_valid()) {
+            doc["reported_at"] = ESPTime::from_epoch_utc(clock.timestamp)
+                .strftime("%Y-%m-%dT%H:%M:%SZ");
+          }
+          if (monitor.has_reading()) {
+            doc["total_m3"] = monitor.total_litres() / 1000.0;
+            doc["last_month_m3"] = monitor.last_month_litres() / 1000.0;
+            doc["battery_years"] = monitor.battery_years();
+            doc["rssi_dbm"] = monitor.rssi_dbm();
+            doc["reading_age_s"] = monitor.age_seconds(now_ms);
+            if (monitor.received_at() != 0) {
+              doc["received_at"] = ESPTime::from_epoch_utc(monitor.received_at())
+                  .strftime("%Y-%m-%dT%H:%M:%SZ");
+            }
+          }
+
+          std::string payload;
+          serializeJson(doc, payload);
+          if (id(mqtt_client).publish("${mqtt_state_topic}", payload, 0, false)) {
+            monitor.published(now_ms, ${stale_after_ms}ULL);
+          }
+
+spi:
+  clk_pin: GPIO9
+  mosi_pin: GPIO10
+  miso_pin: GPIO11
+
+wmbus_radio:
+  id: water_radio
+  radio_type: SX1262
+  cs_pin: GPIO8
+  reset_pin: GPIO12
+  busy_pin: GPIO13
+  irq_pin:
+    number: GPIO14
+    mode: input
+  fem_en_pin: GPIO2
+  fem_ctrl_pin: GPIO7
+  fem_pa_pin: GPIO46
+  dio2_rf_switch: true
+  has_tcxo: true
+  # A TCXO board sets XOSC_START_ERR on every power-up: the chip tries its own
+  # crystal before DIO3 is told to power the TCXO, and DIO3 is configured after
+  # reset. Clearing it once the reference is up is what the datasheet expects,
+  # and it is what makes the flag mean something - one that stays cleared was a
+  # boot artefact, one that comes back is a reference that really is not
+  # starting. Left off, the flag is always set and reports nothing.
+  clear_device_errors_on_boot: true
+  publish_dev_err_after_clear: false
+  rx_gain: boosted
+  # false is the right default. true switches the receive path to streaming and
+  # costs about 7 dB in weak signal - measured off/on/off on one board, with
+  # three untouched controls holding their RSSI percentile to the decibel.
+  # Turn it on only if a meter here actually sends more than about 150 decoded
+  # bytes: a three-phase electricity meter does, a water or heat meter does not.
+  # Check your longest decoded frame before enabling it prophylactically.
+  long_gfsk_packets: false
+  listen_mode: t1
+  listen_mode_filter_after_parse: false
+  diagnostic_mode: "off"
+  on_frame:
+    - mark_as_handled: false
+      then:
+        - lambda: |-
+            uint32_t meter_id = 0;
+
+            if (!frame->try_get_meter_id_raw(meter_id))
+              return;
+
+            const auto &bytes = frame->data();
+            if (bytes.size() < 10) return;
+            const water::MeterIdentity identity{
+                meter_id, static_cast<uint16_t>(bytes[2] | (uint16_t(bytes[3]) << 8)),
+                bytes[8], bytes[9]};
+            const uint64_t now_ms = esp_timer_get_time() / 1000ULL;
+            const bool selected = id(meter_profile_v2).selected.valid() &&
+                identity == id(meter_profile_v2).selected;
+            if (!selected && !id(meter_discovery).scanning(now_ms)) return;
+
+            izar::Reading reading;
+            const bool decoded = izar::decode(bytes, reading);
+            id(meter_discovery).observe(identity, frame->rssi(), decoded,
+                decoded ? reading.total_litres : 0, now_ms);
+            if (!selected) return;
+            if (!decoded) {
+              ESP_LOGW("izar", "Failed to decode IZAR telegram");
+              return;
+            }
+
+            const float total_m3 =
+                reading.total_litres / 1000.0f;
+
+            const float last_month_m3 =
+                reading.last_month_litres / 1000.0f;
+
+            auto clock = id(sntp_time).now();
+            if (!clock.is_valid()) clock = id(ha_time).now();
+            const uint32_t received_at = clock.is_valid() ? clock.timestamp : 0;
+            id(water_monitor).record(
+                esp_timer_get_time() / 1000ULL, reading.total_litres,
+                reading.last_month_litres, reading.battery_years,
+                frame->rssi(), received_at);
+            if (clock.is_valid()) {
+              id(meter_profile_v2).record(
+                  reading.total_litres, received_at,
+                  clock.year * 1000U + clock.day_of_year,
+                  clock.year * 10000U + clock.month * 100U + clock.day_of_month,
+                  ${stale_after_ms}ULL / 1000);
+            }
+
+            // Local readings refresh for every decoded frame, independently
+            // of the MQTT change/heartbeat policy.
+            id(water_total).publish_state(total_m3);
+            id(water_last_month).publish_state(last_month_m3);
+            id(water_battery).publish_state(reading.battery_years);
+            id(meter_rssi).publish_state(frame->rssi());
+
+            id(meter_rx_age).publish_state(0);
+            id(meter_reading_status).publish_state("fresh");
+            id(meter_last_rx).publish_state(received_at != 0
+                ? ESPTime::from_epoch_utc(received_at).strftime("%Y-%m-%dT%H:%M:%SZ")
+                : "Clock not synchronised at reception");
+        - script.execute: update_consumption_display
+        - script.execute: publish_water_state

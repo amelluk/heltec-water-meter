@@ -1,0 +1,17 @@
+# Generated ESPHome files and local configuration.
+/.esphome/
+/secrets.yaml
+
+# Local Python environments (including the obsolete root-level environment).
+/.venv/
+/venv/
+/env/
+/bin/
+/lib/
+/pyvenv.cfg
+__pycache__/
+*.pyc
+
+# Local tooling and operating-system metadata.
+/node_modules/
+.DS_Store

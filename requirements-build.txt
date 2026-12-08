@@ -1,0 +1,2 @@
+# Verified firmware builder. Keep upgrades deliberate and re-run project checks.
+esphome==2026.11.2
